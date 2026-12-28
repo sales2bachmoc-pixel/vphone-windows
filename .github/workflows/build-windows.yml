@@ -1,0 +1,336 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build mode: fast (~2 min, reuses official QEMU/maker) or full-source (~45 min, compiles QEMU+GPU+maker from source)'
+        required: true
+        default: 'fast'
+        type: choice
+        options:
+          - fast
+          - full-source
+      version:
+        description: 'App version X.Y.Z (leave empty to use app/VERSION)'
+        required: false
+        default: ''
+        type: string
+      base_release_tag:
+        description: 'Upstream release tag for base binaries/maker sources (leave empty to use v<app/VERSION>)'
+        required: false
+        default: ''
+        type: string
+      use_pgo:
+        description: 'Use PGO profile for QEMU in full-source mode'
+        required: false
+        default: true
+        type: boolean
+      create_release:
+        description: 'Publish installer to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-fast:
+    name: Build Installer (Fast)
+    if: github.event_name == 'push' || inputs.build_mode == 'fast'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build version and release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $appVer = (Get-Content -LiteralPath 'app/VERSION' -Raw).Trim()
+          if ('${{ github.event_name }}' -eq 'push') {
+            $tag = '${{ github.ref_name }}'
+            $ver = $tag.TrimStart('v')
+            $createRelease = 'true'
+          } else {
+            $ver = if ('${{ inputs.version }}'.Trim()) { '${{ inputs.version }}'.Trim().TrimStart('v') } else { $appVer }
+            $tag = "v$ver"
+            $createRelease = '${{ inputs.create_release }}'
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Version must be X.Y.Z (got '$ver')."
+          }
+          $baseTag = if ('${{ inputs.base_release_tag }}'.Trim()) { '${{ inputs.base_release_tag }}'.Trim() } else { "v$appVer" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "base_tag=$baseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "create_release=$createRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Version=$ver | ReleaseTag=$tag | BaseTag=$baseTag | CreateRelease=$createRelease"
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) {
+            choco install nsis --no-progress -y
+          }
+          & $nsis /VERSION
+
+      - name: Run NSIS installer self-tests
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\test-install.ps1
+
+      - name: Build Windows installer (.exe) and portable zip
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-fast.ps1 `
+            -Version '${{ steps.meta.outputs.version }}' `
+            -BaseTag '${{ steps.meta.outputs.base_tag }}'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vphone-windows-${{ steps.meta.outputs.version }}-fast
+          path: |
+            dist/vphone-windows-${{ steps.meta.outputs.version }}-setup.exe
+            dist/vphone-windows-${{ steps.meta.outputs.version }}-portable.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.create_release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.meta.outputs.release_tag }}'
+          $ver = '${{ steps.meta.outputs.version }}'
+          $baseTag = '${{ steps.meta.outputs.base_tag }}'
+          $files = @(
+            "dist/vphone-windows-$ver-setup.exe",
+            "dist/vphone-windows-$ver-portable.zip",
+            "dist/SHA256SUMS.txt"
+          )
+          $notes = @"
+          Automated Windows build of **vphone-windows $ver** (fast mode, based on upstream ``atomsprout/vphone-windows`` $baseTag).
+
+          ### Downloads
+          - ``vphone-windows-$ver-setup.exe`` — Windows x64 installer (no admin required)
+          - ``vphone-windows-$ver-portable.zip`` — Portable folder archive
+          - ``SHA256SUMS.txt`` — SHA-256 checksums
+
+          ### Requirements
+          - Windows 10/11 x64, Vulkan GPU with ``VK_EXT_external_memory_host``, 16 GB+ RAM, ~75 GiB free space when creating the phone folder.
+          "@
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            gh release edit $tag --notes $notes
+          } else {
+            gh release create $tag @files --title "vphone-windows $ver" --notes $notes
+          }
+
+  build-full-source:
+    name: Build Installer (Full Source)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'full-source'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Free disk space on runner
+        shell: pwsh
+        run: |
+          Get-PSDrive C
+          foreach ($dir in 'C:\Android', 'C:\Program Files\dotnet\sdk-manifests', 'C:\Program Files (x86)\Android', 'C:\SeleniumWebDrivers', 'C:\hostedtoolcache\windows\CodeQL') {
+            if (Test-Path -LiteralPath $dir) {
+              Write-Host "Removing $dir ..."
+              Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive C
+
+      - name: Checkout repository and pinned submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Resolve build version and release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $appVer = (Get-Content -LiteralPath 'app/VERSION' -Raw).Trim()
+          $ver = if ('${{ inputs.version }}'.Trim()) { '${{ inputs.version }}'.Trim().TrimStart('v') } else { $appVer }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Version must be X.Y.Z (got '$ver')."
+          }
+          $baseTag = if ('${{ inputs.base_release_tag }}'.Trim()) { '${{ inputs.base_release_tag }}'.Trim() } else { "v$appVer" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "base_tag=$baseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "base_version=$($baseTag.TrimStart('v'))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup MSYS2 CLANG64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git make diffutils tar
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-meson
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-glib2
+            mingw-w64-clang-x86_64-pixman
+            mingw-w64-clang-x86_64-libslirp
+            mingw-w64-clang-x86_64-zstd
+            mingw-w64-clang-x86_64-nettle
+            mingw-w64-clang-x86_64-gnutls
+            mingw-w64-clang-x86_64-sdl2-compat
+            mingw-w64-clang-x86_64-libplist
+            mingw-w64-clang-x86_64-libusbmuxd
+            mingw-w64-clang-x86_64-libimobiledevice-glue
+            mingw-w64-clang-x86_64-libssh2
+            mingw-w64-clang-x86_64-libarchive
+            mingw-w64-clang-x86_64-curl
+            mingw-w64-clang-x86_64-libusb
+
+      - name: Setup Python 3.13 for maker bundle
+        id: py313
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: 'x64'
+
+      - name: Install Rust pinned nightly toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install nightly-2026-11-03 --profile minimal
+          rustup target add --toolchain nightly-2026-11-03 x86_64-pc-windows-gnullvm
+          rustup show
+
+      - name: Build QEMU, metal2vulkan, reims-vgpu, and lzfse from source
+        run: |
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+          if [[ "${{ inputs.use_pgo }}" == "true" ]]; then
+            bash build/build.sh
+          else
+            bash build/build.sh --no-pgo
+          fi
+
+      - name: Prepare maker sources and prebuilt vphone-cli.exe
+        shell: pwsh
+        run: |
+          $baseTag = '${{ steps.meta.outputs.base_tag }}'
+          $baseVer = '${{ steps.meta.outputs.base_version }}'
+          $makerSrc = Join-Path $PWD '_work\maker-src'
+          $makerOutBin = Join-Path $PWD '_work\out\maker\bin'
+          $tmp = Join-Path $PWD '_work\maker-dl'
+          [void](New-Item -ItemType Directory -Force -Path $makerSrc, $makerOutBin, $tmp)
+
+          $makerTar = Join-Path $tmp "vphone-maker-$baseVer-source.tar.gz"
+          $makerUrl = "https://github.com/atomsprout/vphone-windows/releases/download/$baseTag/vphone-maker-$baseVer-source.tar.gz"
+          Write-Host "Downloading maker sources: $makerUrl"
+          & "$env:SystemRoot\System32\curl.exe" -fSL --retry 3 -o $makerTar $makerUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $makerUrl" }
+          & "$env:SystemRoot\System32\tar.exe" -xzf $makerTar -C $makerSrc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $makerTar" }
+          if (-not (Test-Path -LiteralPath (Join-Path $makerSrc 'swift\.build\checkouts'))) {
+            [void](New-Item -ItemType Directory -Force -Path (Join-Path $makerSrc 'swift\.build'))
+            if (Test-Path -LiteralPath (Join-Path $makerSrc 'checkouts')) {
+              Move-Item -LiteralPath (Join-Path $makerSrc 'checkouts') -Destination (Join-Path $makerSrc 'swift\.build\checkouts')
+            }
+          }
+
+          # Extract vphone-cli.exe and Swift runtime DLLs from official base setup so SKIP_SWIFT=1 works without installing Swift 6.4 SDK
+          $baseSetup = Join-Path $tmp "vphone-windows-$baseVer-setup.exe"
+          $setupUrl = "https://github.com/atomsprout/vphone-windows/releases/download/$baseTag/vphone-windows-$baseVer-setup.exe"
+          Write-Host "Downloading base setup for vphone-cli.exe + Swift runtime: $setupUrl"
+          & "$env:SystemRoot\System32\curl.exe" -fSL --retry 3 -o $baseSetup $setupUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $setupUrl" }
+          $extractDir = Join-Path $tmp 'base-bin'
+          & 'C:\Program Files\7-Zip\7z.exe' x -y "-o$extractDir" $baseSetup 'bin/*' | Out-Null
+          if (-not (Test-Path -LiteralPath (Join-Path $extractDir 'bin\vphone-cli.exe'))) {
+            $nsisDir = Join-Path $tmp 'nsis-base'
+            Start-Process -FilePath $baseSetup -ArgumentList '/S', "/D=$nsisDir" -Wait | Out-Null
+            Copy-Item -LiteralPath (Join-Path $nsisDir 'bin') -Destination $extractDir -Recurse -Force
+            Start-Process -FilePath (Join-Path $nsisDir 'uninstall.exe') -ArgumentList '/S', "_?=$nsisDir" -Wait | Out-Null
+          }
+          Copy-Item -LiteralPath (Join-Path $extractDir 'bin\vphone-cli.exe') -Destination $makerOutBin -Force
+          $swiftDir = Join-Path $tmp 'swift-runtime'
+          [void](New-Item -ItemType Directory -Force -Path $swiftDir)
+          Copy-Item -Path (Join-Path $extractDir 'bin\*.dll') -Destination $swiftDir -Force
+
+      - name: Build maker tools (restore.exe, vssh.exe, zbm.dll) and bundle Python
+        run: |
+          py_dir=$(dirname "$(cygpath -u '${{ steps.py313.outputs.python-path }}')")
+          swift_rt=$(cygpath -u "$PWD/_work/maker-dl/swift-runtime")
+          SKIP_SWIFT=1 PYTHON="$py_dir" SWIFT_RUNTIME="$swift_rt" bash maker/build.sh
+          echo "MSYS2_ROOT=$(cygpath -aw /)" >> "$GITHUB_ENV"
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) {
+            choco install nsis --no-progress -y
+          }
+          & $nsis /VERSION
+
+      - name: Package portable folder, source archives, and NSIS installer
+        shell: powershell
+        run: |
+          Write-Host "Using MSYS2_ROOT=$env:MSYS2_ROOT"
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -Version '${{ steps.meta.outputs.version }}'
+
+          $ver = '${{ steps.meta.outputs.version }}'
+          $files = Get-ChildItem -LiteralPath 'dist' -File | Where-Object { $_.Name -like "*-$ver-*" }
+          $sums = foreach ($f in $files) {
+            $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          Set-Content -LiteralPath 'dist\SHA256SUMS.txt' -Value $sums -Encoding ASCII
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vphone-windows-${{ steps.meta.outputs.version }}-full-source
+          path: |
+            dist/vphone-windows-${{ steps.meta.outputs.version }}-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: inputs.create_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.meta.outputs.release_tag }}'
+          $ver = '${{ steps.meta.outputs.version }}'
+          $files = @(Get-ChildItem -LiteralPath 'dist' -File | Where-Object { $_.Name -like "*-$ver-*" -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
+          $notes = @"
+          Automated **Full-Source** Windows build of **vphone-windows $ver**.
+
+          Compiled from source on GitHub Actions (QEMU + metal2vulkan + reims-vgpu + lzfse + maker restore/vssh/zbm + NSIS installer).
+          "@
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            gh release edit $tag --notes $notes
+          } else {
+            gh release create $tag @files --title "vphone-windows $ver" --notes $notes
+          }
